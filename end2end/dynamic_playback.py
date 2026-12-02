@@ -8,7 +8,7 @@ Given a cuRobo-planned joint trajectory plus the SceneBundle returned by
      and the manipulation target as a free rigid body sitting at its
      scene-builder pose.
   2. Steps a :class:`newton.solvers.SolverMuJoCo` solver under PD position
-     control, feeding the planned joint trajectory into ``joint_target_q``
+     control, feeding the planned joint trajectory into ``joint_target_pos``
      waypoint-by-waypoint. The Robotiq ``finger_joint`` close (already
      appended to the trajectory by the demo) drives the URDF's mimic
      constraints, so all six finger DOFs close together.
@@ -116,9 +116,9 @@ class _RobotLayout:
     """Bookkeeping for how Newton laid out the URDF after add_urdf.
 
     Indices reference ``builder.joint_label`` order. ``q_start`` values
-    are per-DOF offsets into ``model.joint_q`` / ``control.joint_target_q``;
+    are per-DOF offsets into ``model.joint_q`` / ``control.joint_target_pos``;
     ``qd_start`` values are per-DOF offsets into ``model.joint_qd`` /
-    ``control.joint_target_qd`` (same as q_start for single-DOF joints,
+    ``control.joint_target_vel`` (same as q_start for single-DOF joints,
     which is everything we have).
     """
 
@@ -647,7 +647,7 @@ def _build_scene(
     velocity_close_drives: List[Tuple[int, float]] = []
     if profile.gripper_control_mode == "velocity":
         # NewtonDataGen-style parallel jaw: ke=0, high kd, velocity mode.
-        # Closing happens by setting joint_target_qd to a constant
+        # Closing happens by setting joint_target_vel to a constant
         # closing rate during the close phase; contact equilibrium stops
         # the motion. Match `newton_grasp_eval.py`'s `FINGER_KD=800`.
         velocity_kd = float(profile.dynamic_overrides.get("finger_velocity_kd", 800.0))
@@ -1022,7 +1022,7 @@ def _set_joint_targets(
     arm_q: np.ndarray,
     gripper_q: Dict[str, float],
 ) -> np.ndarray:
-    """Build the per-DOF ``joint_target_q`` array for one waypoint.
+    """Build the per-DOF ``joint_target_pos`` array for one waypoint.
 
     Args:
         arm_q: array of length ``len(layout.arm_q_starts)`` with arm joint
@@ -1348,16 +1348,16 @@ def simulate_and_export(
             gripper_q[name] = (
                 float(joint_traj[wp_idx, col]) if col < n_traj_dof else open_v
             )
-        targets_np = control.joint_target_q.numpy()
+        targets_np = control.joint_target_pos.numpy()
         targets_np = _set_joint_targets(targets_np, layout, arm_q, gripper_q)
-        control.joint_target_q.assign(targets_np)
+        control.joint_target_pos.assign(targets_np)
 
         # Velocity-mode close (parallel-jaw style): instead of ramping
-        # position, set joint_target_qd directly. The trajectory tells
+        # position, set joint_target_vel directly. The trajectory tells
         # us *which* phase we're in (open / closing / closed) by
         # comparing the current gripper target to the open value.
         if layout.velocity_close_drives:
-            vel_targets = control.joint_target_qd.numpy()
+            vel_targets = control.joint_target_vel.numpy()
             for k, (q_off, close_vel) in enumerate(layout.velocity_close_drives):
                 name, _, open_v, close_v = layout.gripper_drives[k]
                 target = gripper_q[name]
@@ -1366,7 +1366,7 @@ def simulate_and_export(
                 # target == open_v so target_vel = 0 (no closing pressure).
                 is_open = abs(target - open_v) < 1e-6
                 vel_targets[q_off] = 0.0 if is_open else close_vel
-            control.joint_target_qd.assign(vel_targets)
+            control.joint_target_vel.assign(vel_targets)
 
         for s in range(sim_substeps):
             states[0].clear_forces()
@@ -1396,7 +1396,7 @@ def simulate_and_export(
 
         # --- Tracking-error accumulator (per arm joint) ---
         joint_q_now = states[0].joint_q.numpy()
-        tgt_q_now = control.joint_target_q.numpy()
+        tgt_q_now = control.joint_target_pos.numpy()
         arm_measured = joint_q_now[arm_q_offsets_np]
         arm_target = tgt_q_now[arm_q_offsets_np]
         arm_err = np.abs(arm_target - arm_measured)
@@ -1623,7 +1623,7 @@ class DynamicSession:
         self.control = self.model.control()
         # Initialize the PD target to the START config (home arm + open
         # gripper) so the initial settle HOLDS the home pose. Without this,
-        # control.joint_target_q defaults to ~zero and the PD drags the
+        # control.joint_target_pos defaults to ~zero and the PD drags the
         # arm off home during settle, which then shows up as a visible
         # "jump" when the first planned segment begins from the (correct)
         # home pose. Mirrors the per-frame target set in drive_segments.
@@ -1638,9 +1638,9 @@ class DynamicSession:
             name: open_v
             for name, _q_off, open_v, _close_v in self.layout.gripper_drives
         }
-        init_tgt = self.control.joint_target_q.numpy()
+        init_tgt = self.control.joint_target_pos.numpy()
         init_tgt = _set_joint_targets(init_tgt, self.layout, init_arm, init_grip)
-        self.control.joint_target_q.assign(init_tgt)
+        self.control.joint_target_pos.assign(init_tgt)
         self.step_dt = self.effective_dt
 
         # The model defaults now contain the caller's requested home arm,
@@ -1767,15 +1767,15 @@ class DynamicSession:
         # qacc warm-start, applied forces, activations, and controller buffers.
         self.solver.reset(self.states[0], flags=0)
 
-        targets = self.control.joint_target_q.numpy()
+        targets = self.control.joint_target_pos.numpy()
         targets = _set_joint_targets(
             targets,
             self.layout,
             self._reset_arm_q,
             self._reset_gripper_q,
         )
-        self.control.joint_target_q.assign(targets)
-        self.control.joint_target_qd.zero_()
+        self.control.joint_target_pos.assign(targets)
+        self.control.joint_target_vel.zero_()
 
         if clear_frames:
             self.frames.clear()
@@ -1846,14 +1846,14 @@ class DynamicSession:
                     gripper_q[name] = (
                         float(joint_traj[wp_idx, col]) if col < n_traj_dof else open_v
                     )
-                targets_np = self.control.joint_target_q.numpy()
+                targets_np = self.control.joint_target_pos.numpy()
                 targets_np = _set_joint_targets(
                     targets_np, self.layout, arm_q, gripper_q
                 )
-                self.control.joint_target_q.assign(targets_np)
+                self.control.joint_target_pos.assign(targets_np)
 
                 if self.layout.velocity_close_drives:
-                    vel_targets = self.control.joint_target_qd.numpy()
+                    vel_targets = self.control.joint_target_vel.numpy()
                     for k, (q_off, close_vel) in enumerate(
                         self.layout.velocity_close_drives
                     ):
@@ -1861,7 +1861,7 @@ class DynamicSession:
                         target = gripper_q[name]
                         is_open = abs(target - open_v) < 1e-6
                         vel_targets[q_off] = 0.0 if is_open else close_vel
-                    self.control.joint_target_qd.assign(vel_targets)
+                    self.control.joint_target_vel.assign(vel_targets)
 
             for s in range(self.sim_substeps):
                 self.states[0].clear_forces()
@@ -1887,7 +1887,7 @@ class DynamicSession:
 
             # Per-frame arm tracking-error accumulator (target vs measured).
             joint_q_np = self.states[0].joint_q.numpy()
-            tgt_q_np = self.control.joint_target_q.numpy()
+            tgt_q_np = self.control.joint_target_pos.numpy()
             arm_err = np.abs(
                 tgt_q_np[self._arm_q_offsets] - joint_q_np[self._arm_q_offsets]
             )
